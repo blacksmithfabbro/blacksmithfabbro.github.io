@@ -2,6 +2,7 @@
 <html lang="ru">
 <head>
   <meta charset="utf-8">
+  <meta http-equiv="Cache-Control" content="no-cache">
   <meta name="viewport" content="width=device-width, initial-scale=1, user-scalable=no">
   <title>Phaser Walk</title>
   <style>
@@ -11,7 +12,38 @@
 </head>
 <body>
   <div id="game"></div>
-  <script src="phaser.min.js"></script>
-  <script src="game.js"></script>
+  <script>
+    // Загрузчик: версия берётся из version.json (в обход кэша), скрипты
+    // подключаются с ?v=<версия>, чтобы после обновления браузер брал новые файлы.
+    // Этот файл менять не нужно — достаточно поднять версию в version.json.
+    (function () {
+      function load(src, done) {
+        var s = document.createElement('script');
+        s.src = src;
+        s.onload = done || null;
+        s.onerror = function () { console.error('Не удалось загрузить ' + src); };
+        document.body.appendChild(s);
+      }
+      function start(v) {
+        var q = '?v=' + encodeURIComponent(v);
+        load('phaser.min.js' + q, function () { load('game.js' + q); });
+      }
+      fetch('version.json?t=' + Date.now(), { cache: 'no-store' })
+        .then(function (r) {
+          if (!r.ok) throw new Error('HTTP ' + r.status);
+          return r.json();
+        })
+        .then(function (d) {
+          if (!d || !d.version) throw new Error('version.json без поля version');
+          window.GAME_VERSION = String(d.version);
+          start(window.GAME_VERSION);
+        })
+        .catch(function () {
+          // version.json недоступен — всё равно запускаем игру, но без кэша
+          window.GAME_VERSION = null;
+          start(String(Date.now()));
+        });
+    })();
+  </script>
 </body>
 </html>

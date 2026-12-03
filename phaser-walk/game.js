@@ -6,6 +6,20 @@ var WAVE_MAX = 3;
 var BALL_RADIUS = 18;
 var HIT_RADIUS = BALL_RADIUS + 6;
 
+// --- Прыжки шариков ---
+var HOP_DISTANCE_MIN = 30;
+var HOP_DISTANCE_MAX = 60;
+var HOP_HEIGHT = 25;
+var HOP_DURATION = 350;
+var HOP_COOLDOWN_MIN = 1200;
+var HOP_COOLDOWN_MAX = 2500;
+var FLEE_RADIUS = 130;
+var HIT_STUN = 500;
+var SPAWN_HOP_DELAY = 800;      // новые шарики не прыгают первые 800 мс
+var EDGE = 40;                  // отступ от краёв полосы земли
+
+var VERSION_CHECK_MS = 60000;   // как часто проверять version.json
+
 var W = 720, H = 1280;
 var GROUND_TOP = 960;                 // верхняя граница полосы земли
 var Y_MIN = 1010, Y_MAX = 1240;       // где могут стоять ноги персонажа
@@ -60,6 +74,12 @@ var sceneMethods = {
       fontFamily: 'sans-serif', fontSize: '32px', fontStyle: 'bold',
       color: '#ffffff', stroke: '#000000', strokeThickness: 5
     }).setOrigin(0, 0.5).setScrollFactor(0).setDepth(10000);
+
+    // Номер версии в правом нижнем углу
+    this.add.text(W - 12, H - 10, 'v' + (window.GAME_VERSION || '?'), {
+      fontFamily: 'sans-serif', fontSize: '18px', color: '#ffffff'
+    }).setOrigin(1, 1).setAlpha(0.5).setScrollFactor(0).setDepth(10000);
+    startVersionCheck();
 
     this.balls = [];
     this.waveTimer = null;
@@ -120,22 +140,101 @@ var sceneMethods = {
 
   // --- Шарики ---
 
-  // Шарик = Container в точке на земле (x, gy); сам круг и полоска HP — над ней.
+  // Шарик = Container в точке на земле (x, y):
+  //   shadow — тень на земле (не прыгает);
+  //   body   — поднимается при прыжке: squash (сплющивание) → img (дыхание) + полоска HP.
+  // Дыхание (scale img) и сплющивание (scale squash) — на разных объектах, не конфликтуют.
   makeBall: function (x, gy) {
     var R = BALL_RADIUS;
+    var shadow = this.add.ellipse(0, 0, R * 2, R * 0.6, 0x000000, 0.3);
     var img = this.add.image(0, -R, 'ball');
+    var squash = this.add.container(0, 0, [img]);   // точка опоры сплющивания — низ шарика
     var bar = this.add.graphics();
-    var ball = this.add.container(x, gy, [img, bar]);
-    ball.img = img; ball.bar = bar;
+    var body = this.add.container(0, 0, [squash, bar]);
+    var ball = this.add.container(x, gy, [shadow, body]);
+    ball.shadow = shadow; ball.body = body; ball.squash = squash; ball.img = img; ball.bar = bar;
     ball.hp = BALL_HP;
     ball.alive = true;
-    ball.cx = x; ball.cy = gy - R;     // центр круга (для попаданий)
+    ball.hopping = false;
+    var now = this.time.now;
+    ball.readyAt = now + SPAWN_HOP_DELAY;                                  // раньше — не прыгать
+    ball.nextHop = now + Math.max(SPAWN_HOP_DELAY, Phaser.Math.Between(HOP_COOLDOWN_MIN, HOP_COOLDOWN_MAX));
     ball.setDepth(gy).setScale(0);
     this.drawHpBar(ball);
 
     this.tweens.add({ targets: ball, scale: 1, duration: 250, ease: 'Back.Out' });
     this.tweens.add({ targets: img, scale: 1.08, duration: 800, yoyo: true, repeat: -1, ease: 'Sine.InOut' });
     return ball;
+  },
+
+  // Текущий центр круга и высота над землёй
+  ballCenter: function (b) { return { x: b.x, y: b.y + b.body.y - BALL_RADIUS }; },
+  ballAir: function (b) { return -b.body.y; },
+
+  // Каждый кадр: сортировка по глубине и решение, когда прыгать
+  updateBalls: function (now) {
+    var h = this.hero;
+    for (var i = 0; i < this.balls.length; i++) {
+      var b = this.balls[i];
+      b.setDepth(b.y);
+      if (!b.alive || b.hopping || now < b.readyAt) continue;
+      var near = Phaser.Math.Distance.Between(b.x, b.y, h.x, h.y) < FLEE_RADIUS;
+      if (near || now >= b.nextHop) this.hopBall(b);   // убегание сразу, но не раньше паузы
+    }
+  },
+
+  // Точка приземления: от персонажа ±25°, зажата в полосе земли
+  hopTarget: function (b) {
+    var h = this.hero;
+    var v = new Phaser.Math.Vector2(b.x - h.x, b.y - h.y);
+    if (v.lengthSq() < 1) v.setToPolar(Math.random() * Math.PI * 2);
+    v.normalize().rotate(Phaser.Math.DegToRad(Phaser.Math.Between(-25, 25)));
+    var len = Phaser.Math.Between(HOP_DISTANCE_MIN, HOP_DISTANCE_MAX);
+
+    function clamped(dx, dy) {
+      var x = Phaser.Math.Clamp(b.x + dx * len, EDGE, W - EDGE);
+      var y = Phaser.Math.Clamp(b.y + dy * len, Y_MIN, Y_MAX);
+      return { x: x, y: y, d: Phaser.Math.Distance.Between(b.x, b.y, x, y) };
+    }
+    var p = clamped(v.x, v.y);
+    if (p.d < len * 0.4) {
+      // упёрлись в край — прыгаем вдоль него (перпендикулярно), туда, где больше места
+      var a = clamped(-v.y, v.x), c = clamped(v.y, -v.x);
+      var side = a.d >= c.d ? a : c;
+      if (side.d > p.d) p = side;
+    }
+    return p;
+  },
+
+  hopBall: function (b) {
+    var p = this.hopTarget(b), sq = b.squash;
+    b.hopping = true;
+    this.tweens.killTweensOf(sq);
+    sq.setScale(1);
+
+    // приседание перед прыжком
+    this.tweens.add({
+      targets: sq, scaleX: 1.15, scaleY: 0.8, duration: 80, ease: 'Quad.Out',
+      onComplete: function () {
+        if (!b.alive) return;
+        this.tweens.add({ targets: sq, scaleX: 0.92, scaleY: 1.1, duration: 100 });   // вытягивается в полёте
+        this.tweens.add({ targets: b.body, y: -HOP_HEIGHT, duration: HOP_DURATION / 2, yoyo: true, ease: 'Sine.Out' });
+        this.tweens.add({ targets: b.shadow, scale: 0.6, alpha: 0.45, duration: HOP_DURATION / 2, yoyo: true, ease: 'Sine.Out' });
+        this.tweens.add({
+          targets: b, x: p.x, y: p.y, duration: HOP_DURATION, ease: 'Linear',
+          onComplete: function () {
+            if (!b.alive) return;
+            // приземление: сплющивание и возврат
+            this.tweens.add({ targets: sq, scaleX: 1.2, scaleY: 0.8, duration: 60, yoyo: true, ease: 'Quad.Out',
+              onComplete: function () { sq.setScale(1); } });
+            b.hopping = false;
+            var now = this.time.now;
+            b.readyAt = Math.max(b.readyAt, now + HOP_COOLDOWN_MIN);
+            b.nextHop = Math.max(b.readyAt, now + Phaser.Math.Between(HOP_COOLDOWN_MIN, HOP_COOLDOWN_MAX));
+          }, callbackScope: this
+        });
+      }, callbackScope: this
+    });
   },
 
   drawHpBar: function (ball) {
@@ -168,10 +267,12 @@ var sceneMethods = {
   },
 
   // Живой шарик, центр которого не дальше HIT_RADIUS от точки (x, y)
+  // (по текущей позиции, в том числе в прыжке)
   ballAt: function (x, y) {
-    var found = null, bestD = HIT_RADIUS;
+    var found = null, bestD = HIT_RADIUS, self = this;
     this.balls.forEach(function (b) {
-      var d = Phaser.Math.Distance.Between(x, y, b.cx, b.cy);
+      var c = self.ballCenter(b);
+      var d = Phaser.Math.Distance.Between(x, y, c.x, c.y);
       if (b.alive && d <= bestD) { found = b; bestD = d; }
     });
     return found;
@@ -181,23 +282,33 @@ var sceneMethods = {
     ball.hp -= PLAYER_DAMAGE;
     this.drawHpBar(ball);
 
-    // короткая белая вспышка и «сжатие»
+    // оглушение: не прыгает HIT_STUN мс
+    var now = this.time.now;
+    ball.readyAt = Math.max(ball.readyAt, now + HIT_STUN);
+    ball.nextHop = Math.max(ball.nextHop, ball.readyAt);
+
+    // короткая белая вспышка и «сжатие» (на squash — не мешает дыханию)
     ball.img.setTintFill(0xffffff);
     this.time.delayedCall(70, function () { if (ball.img.active) ball.img.clearTint(); });
-    this.tweens.add({ targets: ball, scaleX: 0.85, scaleY: 1.12, duration: 60, yoyo: true });
+    if (!ball.hopping) {
+      this.tweens.killTweensOf(ball.squash);
+      ball.squash.setScale(1);
+      this.tweens.add({ targets: ball.squash, scaleX: 0.85, scaleY: 1.12, duration: 60, yoyo: true });
+    }
 
     if (ball.hp <= 0) this.popBall(ball);
   },
 
   popBall: function (ball) {
+    var c = this.ballCenter(ball);
     ball.alive = false;
     Phaser.Utils.Array.Remove(this.balls, ball);
-    this.tweens.killTweensOf([ball, ball.img]);
+    this.tweens.killTweensOf([ball, ball.body, ball.squash, ball.img, ball.shadow]);
     this.tweens.add({
       targets: ball, scale: 1.4, alpha: 0, duration: 150,
-      onComplete: function () { ball.destroy(); }   // вместе с полоской HP
+      onComplete: function () { ball.destroy(); }   // вместе с тенью и полоской HP
     });
-    this.popSparks.explode(Phaser.Math.Between(8, 12), ball.cx, ball.cy);
+    this.popSparks.explode(Phaser.Math.Between(8, 12), c.x, c.y);
 
     this.popped += 1;
     this.counterText.setText('× ' + this.popped);
@@ -255,11 +366,12 @@ var sceneMethods = {
     this.tweens.add({ targets: this.marker, scaleX: 1.15, scaleY: 1.15, duration: 300, yoyo: true, repeat: -1 });
   },
 
-  // Цель: t.x/t.y — точка на земле (куда подходить), t.hx/t.hy — точка удара.
+  // Цель: либо шарик (t.ball — персонаж его преследует),
+  // либо точка: t.x/t.y — на земле (куда подходить), t.hx/t.hy — точка удара.
   onClick: function (px, py) {
     var t, ball = this.ballAt(px, py);
     if (ball) {
-      t = { x: ball.x, y: ball.y, hx: ball.cx, hy: ball.cy };
+      t = { ball: ball, x: ball.x, y: ball.y };
     } else {
       t = this.clampPoint(px, py);
       t.hx = t.x; t.hy = t.y - BALL_RADIUS;
@@ -278,6 +390,18 @@ var sceneMethods = {
     if (this.moveTween) { this.moveTween.stop(); this.moveTween = null; }
     this.target = t;
     var h = this.hero;
+
+    if (t.ball) {
+      // Преследование шарика: движение в update() к его текущей позиции
+      if (!t.ball.alive) { this.toIdle(); return; }
+      if (Phaser.Math.Distance.Between(h.x, h.y, t.ball.x, t.ball.y) <= HIT_DIST) {
+        this.attack();
+      } else {
+        this.state = 'walk';
+        this.face(t.ball.x);
+      }
+      return;
+    }
 
     if (Phaser.Math.Distance.Between(h.x, h.y, t.x, t.y) <= HIT_DIST + 2) {
       this.attack();
@@ -305,7 +429,7 @@ var sceneMethods = {
   attack: function () {
     var h = this.hero, t = this.target, arm = h.arm, torso = h.torso;
     this.state = 'attack';
-    this.face(t.x);
+    this.face(t.ball ? t.ball.x : t.x);
     var d = this.dir;
 
     this.tweens.chain({
@@ -336,9 +460,25 @@ var sceneMethods = {
     });
   },
 
-  // Момент удара: урон только если в точке удара есть живой шарик
+  // Момент удара: урон только если шарик сейчас в зоне удара и не высоко в воздухе
   impact: function (t) {
-    var x = t.hx, y = t.hy, ball = this.ballAt(x, y);
+    var h = this.hero, x, y, ball = null, c;
+
+    if (t.ball) {
+      // удар по преследуемому шарику — по его ТЕКУЩЕЙ позиции
+      var b = t.ball;
+      c = b.alive ? this.ballCenter(b) : null;
+      if (c && Phaser.Math.Distance.Between(h.x, h.y, b.x, b.y) <= HIT_DIST + HIT_RADIUS &&
+          this.ballAir(b) <= HOP_HEIGHT / 2) {
+        ball = b;
+      }
+      if (c) { x = c.x; y = c.y; } else { x = h.x + this.dir * HIT_DIST; y = h.y - BALL_RADIUS; }
+    } else {
+      x = t.hx; y = t.hy;
+      ball = this.ballAt(x, y);
+      if (ball && this.ballAir(ball) > HOP_HEIGHT / 2) ball = null;
+      if (ball) { c = this.ballCenter(ball); x = c.x; y = c.y; }
+    }
 
     if (ball) {
       var flash = this.add.circle(x, y, 18, 0xffffff, 0.9).setDepth(4000);
@@ -358,6 +498,13 @@ var sceneMethods = {
     if (this.marker && !this.queued) { this.marker.destroy(); this.marker = null; }
   },
 
+  // Цель пропала (шарик лопнул/исчез) — остановиться и вернуться в idle
+  toIdle: function () {
+    this.target = null;
+    this.state = 'idle';
+    if (this.marker) { this.marker.destroy(); this.marker = null; }
+  },
+
   afterAttack: function () {
     this.target = null;
     if (this.queued) {
@@ -375,6 +522,27 @@ var sceneMethods = {
 
   update: function (time, delta) {
     var dt = delta / 1000, h = this.hero;
+
+    this.updateBalls(time);
+
+    // Преследование шарика: каждый кадр — к его текущей позиции с постоянной скоростью
+    var tb = this.target && this.target.ball;
+    if (this.state === 'walk' && tb) {
+      if (!tb.alive) {
+        this.toIdle();
+      } else {
+        var dx = tb.x - h.x, dy = tb.y - h.y, dist = Math.sqrt(dx * dx + dy * dy);
+        if (this.marker) this.marker.setPosition(tb.x, tb.y).setDepth(tb.y - 1);
+        if (dist <= HIT_DIST) {
+          this.attack();
+        } else {
+          var step = Math.min(WALK_SPEED * dt, dist - HIT_DIST);
+          h.x += dx / dist * step;
+          h.y += dy / dist * step;
+          this.face(tb.x);
+        }
+      }
+    }
 
     if (this.state === 'idle') {
       h.x += this.dir * IDLE_SPEED * dt;
@@ -399,6 +567,50 @@ var sceneMethods = {
     h.setDepth(h.y);
   }
 };
+
+// --- Проверка новой версии (version.json в обход кэша) ---
+function checkGameVersion() {
+  return fetch('version.json?t=' + Date.now(), { cache: 'no-store' })
+    .then(function (r) { return r.ok ? r.json() : null; })
+    .then(function (d) {
+      if (!d || !d.version) return;
+      var v = String(d.version);
+      if (!window.GAME_VERSION) { window.GAME_VERSION = v; return; } // при старте версия не загрузилась
+      if (v !== window.GAME_VERSION) showUpdateBanner(v);
+    })
+    .catch(function () { /* сеть недоступна — проверим в следующий раз */ });
+}
+
+function showUpdateBanner(v) {
+  if (document.getElementById('update-banner')) return;
+  var bar = document.createElement('div');
+  bar.id = 'update-banner';
+  bar.style.cssText = 'position:fixed;left:50%;bottom:16px;transform:translateX(-50%);z-index:1000;' +
+    'display:flex;align-items:center;gap:12px;padding:10px 12px 10px 16px;border-radius:12px;' +
+    'background:rgba(20,20,20,0.92);color:#fff;font:16px sans-serif;box-shadow:0 4px 16px rgba(0,0,0,0.4);' +
+    'white-space:nowrap;box-sizing:border-box;';
+  var text = document.createElement('span');
+  text.textContent = 'Доступна новая версия';
+  text.style.whiteSpace = 'nowrap';
+  text.title = 'v' + v;
+  var btn = document.createElement('button');
+  btn.textContent = 'Обновить';
+  btn.style.cssText = 'min-height:44px;padding:0 18px;border:0;border-radius:8px;background:#43a047;' +
+    'color:#fff;font:bold 16px sans-serif;cursor:pointer;touch-action:manipulation;';
+  btn.addEventListener('click', function () { location.reload(); });
+  bar.appendChild(text);
+  bar.appendChild(btn);
+  document.body.appendChild(bar);
+}
+
+function startVersionCheck() {
+  if (startVersionCheck.started) return;
+  startVersionCheck.started = true;
+  setInterval(checkGameVersion, VERSION_CHECK_MS);
+  document.addEventListener('visibilitychange', function () {
+    if (document.visibilityState === 'visible') checkGameVersion();
+  });
+}
 
 class WalkScene extends Phaser.Scene {}
 Object.assign(WalkScene.prototype, sceneMethods);
